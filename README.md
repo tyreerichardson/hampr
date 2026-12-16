@@ -1,71 +1,98 @@
 # Hampr
 
-**Hampr** is a lightweight, C++17-based command-line task runner designed to simplify executing and managing project-specific commands.
+Hampr is a C++17 command-line task runner for repeatable project commands. Put build, test, or run commands in a project's `config.hampr`, then submit them by name. A separately managed daemon executes tasks one at a time and keeps later submissions in a FIFO queue.
 
-The goal is to build a minimal, local alternative to more complex build automation tools while exploring systems programming concepts such as inter-process communication (IPC), process management, task queues, and daemon architecture.
+The v0.3.0 binary release is validated on macOS 26.6.2 on Apple silicon. Hampr uses macOS system libraries and `/bin/sh`. Commands in your configuration may require their own tools.
 
-## Features
+## Install from the release archive
 
-- Define project-specific commands using a `config.hampr` file.
-- Execute tasks through a simple command-line interface.
-- Communicate between the CLI and a separate daemon using Unix domain sockets.
-- Resolve task configurations based on the project's directory.
-- Validate configuration entries and handle errors.
+From the directory containing the downloaded archive, extract it and copy it into a user-writable prefix. Set `prefix` to change the destination.
 
-## How It Works
+```sh
+tar -xzf hampr-0.3.0-macos-arm64.tar.gz
+prefix="$HOME/.local"
+mkdir -p "$prefix"
+cp -R hampr-0.3.0-macos-arm64/. "$prefix/"
+export PATH="$prefix/bin:$PATH"
+hampr --version
+```
 
-Each project contains a `config.hampr` file defining its available tasks:
+Add the `PATH` export to your shell startup file to keep it across sessions. The archive installs both executables under `bin` and includes the README, changelog, MIT license, daemon startup guide, and an example under `share/hampr`.
+
+## Build and install from source
+
+Use CMake 3.15 or newer and a C++17 compiler. Run these commands from the checkout.
+
+```sh
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+cmake --build build/release --parallel
+ctest --test-dir build/release --output-on-failure
+cmake --install build/release --prefix "$HOME/.local"
+```
+
+Use a separate build directory for development.
+
+```sh
+cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/debug --parallel
+ctest --test-dir build/debug --output-on-failure
+```
+
+From the built Release directory, `cpack -G TGZ` produces the binary archive.
+
+## Start and stop the daemon
+
+Run `hampr <task>` from your project directory. A valid task starts `hamprd` in the background if needed. You can also run `hampr daemon start` before submitting work. Startup waits up to five seconds for the daemon to accept connections. A daemon that is draining its queue keeps ownership until it exits, so retry startup after shutdown finishes.
+
+The background daemon survives terminal closure and appends task output and diagnostics to `/tmp/hampr-$(id -u)/daemon.sock.log`. It uses the environment inherited when it starts. Run `hamprd` directly if you want to run it in the foreground and see task output in that terminal.
+
+| Command | Behavior |
+| --- | --- |
+| `hampr --version` | Print the installed CLI version. |
+| `hampr <task>` | Submit a named task from the current project. |
+| `hampr daemon start` | Start the daemon in the background, or confirm the existing daemon is available. |
+| `hampr daemon status` | Report whether the daemon is available and what the worker is doing. |
+| `hampr queue status` | Show whether the worker is busy and how many tasks are waiting. |
+| `hampr daemon stop` | Stop accepting requests, drain the queue, and exit. |
+
+A successful task submission means the daemon accepted the task. The task's eventual exit status is logged by `hamprd`. Invalid commands, unavailable daemons, and rejected submissions exit with status 1. Status and stop commands never start the daemon. If the connection drops after submission, the CLI reports that it could not confirm acceptance and does not resend the task.
+
+## Configure a project
+
+Create `config.hampr` in the directory where you run `hampr`. The daemon reads that directory's file and runs the selected command there, regardless of its own working directory.
 
 ```ini
+hello=printf 'Hello from Hampr\n'
 build=cmake --build build
-test=ctest --test-dir build
-run=./build/my-app
+test=ctest --test-dir build --output-on-failure
 ```
 
-Run a task from the project's directory:
+Write one `name=command` per line. The first `=` separates the exact task name from the shell command. Blank lines are allowed. Keep names unique, avoid spaces around the separator, and quote shell arguments as you would in `/bin/sh`. Comments and multiline commands are unsupported. Treat a configuration file like a shell script and submit tasks only from projects you trust.
 
-```bash
-hampr build
+## Queue behavior and limitations
+
+- One daemon runs per user. The worker executes one task at a time in the order the daemon accepts requests. Queue status counts waiting tasks separately from the current task.
+- The queue lives in memory. Forced termination can lose queued work. The next daemon startup recovers the stale socket automatically.
+- Use `hampr daemon stop` for graceful shutdown. The CLI acknowledges the request, then the daemon drains active and queued work before exiting. A task that never exits can delay shutdown indefinitely.
+- Task cancellation, persistent queues, task arguments, automatic log rotation, and output streaming to the client are outside this release.
+- The daemon uses a private directory at `/tmp/hampr-$(id -u)`. If you ran a pre-release daemon, stop it using the matching old CLI before switching versions.
+
+## Uninstall
+
+While the binaries are still on your `PATH`, run `hampr daemon stop` if the daemon is running and wait for it to exit. Then remove the installed files from the prefix you used.
+
+```sh
+prefix="$HOME/.local"
+rm -f "$prefix/bin/hampr" "$prefix/bin/hamprd"
+rm -f "$prefix/share/hampr/README.md" "$prefix/share/hampr/CHANGELOG.md" "$prefix/share/hampr/LICENSE"
+rm -f "$prefix/share/hampr/examples/config.hampr" "$prefix/share/hampr/docs/DAEMON_STARTUP.md"
+rmdir "$prefix/share/hampr/examples" "$prefix/share/hampr/docs" "$prefix/share/hampr"
 ```
 
-Hampr uses two components:
+Your project files stay in place.
 
-- **`hampr`** — The CLI that submits task requests.
-- **`hamprd`** — The daemon responsible for receiving requests and, eventually, managing and executing queued tasks.
-
-The CLI sends a task request containing the task name and project directory. The daemon uses that information to locate the appropriate configuration.
-
-## Building
-
-**Requirements:** C++17, CMake, and a Unix-like operating system (macOS or Linux).
-
-```bash
-cmake -S . -B build
-cmake --build build
-```
-
-This builds the `hampr` and `hamprd` executables.
-
-## Development Status
-
-**Hampr is currently under active development.**
-
-The initial CLI task execution functionality has been implemented, and development is focused on transitioning execution to a separate daemon.
-
-Current priorities include:
-
-- Reliable IPC message framing and serialization.
-- Complete configuration validation.
-- Daemon-managed task execution.
-- FIFO task queue management.
-- Automatic daemon startup and lifecycle management.
-
-## Project Goals
-
-Hampr is both a practical developer tool and a hands-on exploration of modern C++ systems programming.
-
-The long-term goal is a lightweight, extensible task runner that can manage builds, tests, and custom commands across multiple projects without requiring a complex CI/CD environment.
+For an implementation walkthrough and C++ exercises, see the [daemon startup guide](docs/DAEMON_STARTUP.md).
 
 ## License
 
-License to be determined.
+Hampr is distributed under the MIT License. See [LICENSE](LICENSE).

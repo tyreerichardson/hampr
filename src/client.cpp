@@ -1,4 +1,6 @@
 #include "client.hpp"
+#include "config.hpp"
+#include "daemon_start.hpp"
 #include "task_request.hpp"
 #include "request_type.hpp"
 #include "ipc.hpp"
@@ -9,59 +11,78 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cerrno>
+#include <cstring>
 
 using namespace std;
 
-bool sendCommand(const std::string& command, RequestType type, const std::string& socketPath) {
-	TaskRequest request = {
-		type,
-		command,
-		std::filesystem::current_path()
-	};
-	
-	int sockFd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if(sockFd == -1) {
-		cout << "socket failed to initialize" << endl;
-		return 1;
-	}
-
-	int noSigPipe = 1;
-
-    if(setsockopt(
-    		sockFd,
-        	SOL_SOCKET,
-       		SO_NOSIGPIPE,
-        	&noSigPipe,
-        	sizeof(noSigPipe)
-    	) == -1) {
-		perror("setsockopt");
-		close(sockFd);
-		return 1;
-	}	
-	
-	sockaddr_un addr{};
-	addr.sun_family = AF_UNIX;
-	strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) -1);
-	
-	int conn = ::connect(sockFd, (struct sockaddr *)&addr, sizeof(struct sockaddr_un));
-	if(conn == -1) {
-		int error = errno;
-		close(sockFd);
-		
-		if(type == RequestType::DaemonControl &&
-			command == "status" && 
-			(error == ENOENT || error == ECONNREFUSED)) {
-			std::cout << "Daemon is not running" << endl;
+bool sendCommand(const std::string& command, RequestType type, const std::string& socketPath,
+				 bool allowStartup) {
+	const bool explicitStart = type == RequestType::DaemonControl && command == "start";
+	std::filesystem::path projectPath;
+	if (!explicitStart) {
+		std::error_code directoryError;
+		projectPath = std::filesystem::current_path(directoryError);
+		if (directoryError) {
+			std::cerr << "Error: could not get current directory: " << directoryError.message() << '\n';
 			return true;
 		}
-
-		errno = error;
-		perror("connect failed");
-		return 1;
 	}
 
-	cout << "Connected to Hampr server!" << endl;
-	
+	if (socketPath == daemonSocketPath()) {
+		struct stat info{};
+		if (lstat(daemonSocketDirectory().c_str(), &info) == 0 && !isPrivateSocketDirectory(info)) {
+			std::cerr << "Error: unsafe daemon socket directory\n";
+			return true;
+		}
+	}
+
+	sockaddr_un addr{};
+	if (socketPath.size() >= sizeof(addr.sun_path)) {
+		std::cerr << "Error: socket path is too long\n";
+		return true;
+	}
+	addr.sun_family = AF_UNIX;
+	std::memcpy(addr.sun_path, socketPath.c_str(), socketPath.size() + 1);
+
+	int sockFd = connectToDaemon(addr);
+	if (sockFd == -1) {
+		const int error = errno;
+		if (allowStartup && daemonUnavailable(error) && (explicitStart || type == RequestType::Task)) {
+			if (!explicitStart && !findTask(projectPath, command)) {
+				std::cerr << "Error: task '" << command << "' is missing or config.hampr is invalid\n";
+				return true;
+			}
+			sockFd = startDaemon(socketPath, addr);
+			if (sockFd == -1) return true;
+		} else {
+			if (daemonUnavailable(error)) {
+				if (daemonHasOwner(socketPath)) {
+					std::cout << "Daemon is starting or shutting down and is not accepting requests\n";
+				} else {
+					std::cout << "Daemon is not running\n";
+				}
+			} else {
+				std::cerr << "Error: could not connect to daemon: " << std::strerror(error) << '\n';
+			}
+			return true;
+		}
+	}
+
+	if (explicitStart) {
+		close(sockFd);
+		std::cout << "Daemon is running\n";
+		return false;
+	}
+
+	TaskRequest request{type, command, projectPath};
+	const timeval timeout{5, 0};
+	if (setsockopt(sockFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1 ||
+		setsockopt(sockFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == -1) {
+		perror("Failed to configure daemon connection");
+		close(sockFd);
+		return true;
+	}
+
 	string message = request.serialize();
 	
 	if(!sendMessage(sockFd, message)) {
@@ -73,16 +94,19 @@ bool sendCommand(const std::string& command, RequestType type, const std::string
 	string response;
 
 	if(!receiveMessage(sockFd, response)) {
-		//perror("Failed to receive daemon response");
-		std::cerr << "Failed to receive daemon response\n";
+		std::cerr << (type == RequestType::Task
+			? "Error: no daemon response; task acceptance could not be confirmed\n"
+			: "Error: no daemon response\n");
 		close(sockFd);
 		return 1;
 	}
 
-	cout << response << endl;
-
 	close(sockFd);
-	
-	return 0;
+	if (response.compare(0, 6, "Error:") == 0) {
+		std::cerr << response << '\n';
+		return true;
+	}
+	cout << response << endl;
+	return false;
 }
 

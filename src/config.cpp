@@ -3,6 +3,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <unordered_map>
 
 using namespace std;
 
@@ -26,33 +27,31 @@ std::optional<Task> findTask(
 
 	string line;
 	while(getline(config, line)) {
-		if(line.empty()) continue;
-		auto pos = line.find("=");
-		string action = "";
+		if(!line.empty() && line.back() == '\r') line.pop_back();
+		if(line.find_first_not_of(" \t") == string::npos) continue;
+
+		const auto pos = line.find('=');
 		if(pos == string::npos) {
-			cout << "Error: Invalid config.hampr entry, missing '='" << endl;
+			std::cerr << "Error: Invalid config.hampr entry, missing '='\n";
 			return nullopt;
 		}
 
-		action = line.substr(0,pos);
-		if(action == taskName) {
-			string cmd = line.substr(pos+1);
-			auto [it, inserted] = tasks.emplace(action, Task{action, cmd});
-			if (!inserted) {
-    			std::cerr << "Error: Duplicate task '" << action << "'\n";
-    			return std::nullopt;
-			}
+		string action = line.substr(0, pos);
+		string cmd = line.substr(pos + 1);
+		if(action.find_first_not_of(" \t") == string::npos ||
+			cmd.find_first_not_of(" \t") == string::npos) {
+			std::cerr << "Error: Empty task name or command in config.hampr\n";
+			return nullopt;
+		}
+
+		if(!tasks.emplace(action, Task{action, cmd, projectPath}).second) {
+			std::cerr << "Error: Duplicate task '" << action << "'\n";
+			return nullopt;
 		}
 	}
 
+	if(config.bad()) return nullopt;
 	auto it = tasks.find(taskName);
-
-	if (it == tasks.end()) {
-    	return std::nullopt;
-	}
-
-	return it->second;					
-
-	cout << "Error: hampr command " << taskName << " was not found in " << CONFIG_FILE << endl;
-	return nullopt;
+	if(it == tasks.end()) return nullopt;
+	return it->second;
 }

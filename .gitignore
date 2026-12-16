@@ -1,2 +1,9 @@
 build/
+build-*/
+cmake-build-*/
 experiments/
+.DS_Store
+*.sock
+daemon.sock.lock
+daemon.sock.start.lock
+daemon.sock.log

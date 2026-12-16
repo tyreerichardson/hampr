@@ -1,19 +1,27 @@
+#include "ipc.hpp"
+
 #include <unistd.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <cstddef>
 #include <string>
 
 bool writeAll(int fd, const void* data, std::size_t size) {
+#ifdef SO_NOSIGPIPE
+    int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == -1) {
+        return false;
+    }
+    constexpr int flags = 0;
+#else
+    constexpr int flags = MSG_NOSIGNAL;
+#endif
     const char* bytes = static_cast<const char*>(data);
     std::size_t totalWritten = 0;
 
     while (totalWritten < size) {
- 		ssize_t written = write(
-    		fd,
-    		bytes + totalWritten,
-    		size - totalWritten
-		);
-		
+        const ssize_t written = send(fd, bytes + totalWritten, size - totalWritten, flags);
+
 		if(written == -1) {
 			if(errno == EINTR) continue;
 			 else return false;

@@ -1,102 +1,81 @@
 #include "control.hpp"
 #include "config.hpp"
 #include "ipc.hpp"
-#include "task_request.hpp"
 
-#include <iostream>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-#include <cstdio>
+#include <utility>
 
-using namespace std;
+namespace {
+struct QueueStatus {
+	bool busy;
+	std::size_t waiting;
+};
+
+QueueStatus snapshot(DaemonState& state) {
+	std::lock_guard<std::mutex> lock(state.queueMutex);
+	return {state.workerBusy, state.taskQueue.size()};
+}
+}
 
 ControlResult handleDaemonControl(
-	const TaskRequest& request,
-	int clientFd,
-	DaemonState& state
+	const TaskRequest& request, int clientFd, DaemonState& state
 ) {
-	if(request.name == "stop") {
-        sendMessage(clientFd, "Daemon shutting down");
-        close(clientFd);
-    	return ControlResult::Shutdown;
-    } else if(request.name == "status") {
-		if(state.workerBusy.load() && state.taskQueue.empty()) sendMessage(clientFd, "Worker is executing the last task");
-     	else if(state.workerBusy.load() && !state.taskQueue.empty()) sendMessage(clientFd, "Worker is executing, with " + to_string(state.taskQueue.size()) + " tasks waiting");
-     	else if(!state.workerBusy.load() && !state.taskQueue.empty()) sendMessage(clientFd, "Worker is between tasks or about to begin execution");
-     	else if(!state.workerBusy.load() && state.taskQueue.empty()) sendMessage(clientFd, "Worker is idle");
-        close(clientFd);
-        return ControlResult::Continue;
-    } else {
-        cout << "Error: unsupported daemon command" << endl;
-        close(clientFd);
-	    return ControlResult::Continue;
+	if (request.name == "stop") {
+		sendMessage(clientFd, "Daemon shutting down");
+		return ControlResult::Shutdown;
 	}
+	if (request.name != "status") {
+		sendMessage(clientFd, "Error: unsupported daemon command");
+		return ControlResult::Continue;
+	}
+
+	const auto [busy, waiting] = snapshot(state);
+	if (busy && waiting == 0) {
+		sendMessage(clientFd, "Worker is executing the last task");
+	} else if (busy) {
+		sendMessage(clientFd, "Worker is executing, with " + std::to_string(waiting) + " tasks waiting");
+	} else if (waiting != 0) {
+		sendMessage(clientFd, "Worker is between tasks or about to begin execution");
+	} else {
+		sendMessage(clientFd, "Worker is idle");
+	}
+	return ControlResult::Continue;
 }
 
 ControlResult handleQueueControl(
-	const TaskRequest& request,
-	int clientFd,
-	DaemonState& state
+	const TaskRequest& request, int clientFd, DaemonState& state
 ) {
-	string message = "Queue Status\n-----------\n";
-	message += (state.workerBusy.load()) ? "Busy\n" : "Idle\n";
-	message += to_string(state.taskQueue.size());
-	
-	if(request.name == "status") {
-        sendMessage(clientFd, message);
-        close(clientFd);
-        return ControlResult::Continue;
-    } else {
-        cout << "Error: unsupported daemon command" << endl;
-        close(clientFd);
-        return ControlResult::Shutdown;
-    }
+	if (request.name != "status") {
+		sendMessage(clientFd, "Error: unsupported queue command");
+		return ControlResult::Continue;
+	}
+	const auto [busy, waiting] = snapshot(state);
+	const std::string worker = busy ? "Busy\n" : "Idle\n";
+	sendMessage(clientFd, "Queue Status\n-----------\n" + worker + std::to_string(waiting));
+	return ControlResult::Continue;
 }
 
-ControlResult handleControl(
-	const TaskRequest& request,
-	int clientFd,
-	DaemonState& state
-) {
-		if(request.name.empty() || request.projectPath.empty()) {
-			if(!sendMessage(clientFd, "Task name or path is empty")) {
-				perror("Task name or path is empty");
-				close(clientFd);
-				return ControlResult::Continue;
-			}
-		}
-		
-	std::cout << "Name: " << request.name << '\n';
-   	std::cout << "Path: " << request.projectPath << '\n';
-
-		
-	string response;
-		
-	ControlResult result = ControlResult::Continue;
-		
-	if(request.type == RequestType::DaemonControl) {
-		result = handleDaemonControl(request, clientFd, state);
-	} else if(request.type == RequestType::QueueControl) {
-		result = handleQueueControl(request, clientFd, state);
-	} else {
-       	std::optional<Task> task = findTask(request.projectPath, request.name);
-	
- 		if(!sendMessage(clientFd, "Task Received")) {
-    		perror("Failed to send message to client");
-        	close(clientFd);
-           	return ControlResult::Shutdown;
-        }
-
-		if(task.has_value()) {
-	       	task->projectPath = request.projectPath;
-			{
-				std::lock_guard<std::mutex> guard(state.queueMutex);
-				state.taskQueue.push(*task);
-			}
-			state.queueCV.notify_one();
-		}
+ControlResult handleControl(const TaskRequest& request, int clientFd, DaemonState& state) {
+	if (request.name.empty() || request.projectPath.empty()) {
+		sendMessage(clientFd, "Error: task name or path is empty");
+		return ControlResult::Continue;
+	}
+	if (request.type == RequestType::DaemonControl) {
+		return handleDaemonControl(request, clientFd, state);
+	}
+	if (request.type == RequestType::QueueControl) {
+		return handleQueueControl(request, clientFd, state);
 	}
 
-	return result;
-};
+	auto task = findTask(request.projectPath, request.name);
+	if (!task) {
+		sendMessage(clientFd, "Error: task '" + request.name + "' is missing or config.hampr is invalid");
+		return ControlResult::Continue;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state.queueMutex);
+		state.taskQueue.push(std::move(*task));
+	}
+	state.queueCV.notify_one();
+	sendMessage(clientFd, "Task Received");
+	return ControlResult::Continue;
+}

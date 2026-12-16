@@ -1,0 +1,4 @@
+hello=printf 'Hello from Hampr\n'
+where=pwd
+first=printf 'first\n' >> task-order.log
+second=printf 'second\n' >> task-order.log
